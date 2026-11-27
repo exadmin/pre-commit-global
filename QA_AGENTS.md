@@ -126,7 +126,8 @@ If it was emty - restore empty (drop temp value)
 5. Delete a line containing a signature and stage the deletion. Ensure that the deletion does not trigger a finding.
 6. After both successful and rejected checks, ensure that no temporary `cf-scan.*` directory remains in the repository.
 
-Findings name the temporary `temp.patch` file. Original file paths and line numbers are not preserved.
+With a cfcli version that recognizes `diff-no-removed-lines.patch`, check that the finding names the staged file
+and the line number from the index. Older versions report locations in the plain-text extract.
 
 ### Test 6: Commit many files
 

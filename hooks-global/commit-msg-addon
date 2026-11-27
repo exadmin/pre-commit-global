@@ -374,50 +374,94 @@ else
               exit 1
           }
           trap '
-              rm -f "$TEMP_SCAN_DIR/temp.patch" "$TEMP_SCAN_DIR/source.patch" \
-                  "$TEMP_SCAN_DIR/files.list" "$TEMP_SCAN_DIR/eligible.list"
+              rm -f "$TEMP_SCAN_DIR/diff.patch" "$TEMP_SCAN_DIR/diff-no-removed-lines.patch" \
+                  "$TEMP_SCAN_DIR/staged-lines.patch" "$TEMP_SCAN_DIR/files.list" \
+                  "$TEMP_SCAN_DIR/eligible.list"
               rmdir "$TEMP_SCAN_DIR"
           ' EXIT
           trap 'exit 1' HUP INT TERM
-          TEMP_PATCH="$TEMP_SCAN_DIR/temp.patch"
-          TEMP_FILES_LIST="$TEMP_SCAN_DIR/files.list"
-          if ! git -C "$REPO_PATH" diff --cached --no-ext-diff --no-textconv --no-color --unified=0 > "$TEMP_SCAN_DIR/source.patch"; then
+          DIFF_PATCH="$TEMP_SCAN_DIR/diff.patch"
+          ADDED_LINES_PATCH="$TEMP_SCAN_DIR/diff-no-removed-lines.patch"
+          if ! LC_ALL=C GIT_DIFF_OPTS=--unified=0 git -C "$REPO_PATH" diff --cached \
+              --no-ext-diff --no-textconv --no-color \
+              --unified=0 --inter-hunk-context=0 --src-prefix=a/ --dst-prefix=b/ \
+              --submodule=short --output-indicator-new=+ --output-indicator-old=- > "$DIFF_PATCH"; then
               cprint "${RED}" "Cannot read staged changes. The commit cannot be checked."
               exit 1
           fi
+          # Write ranges with zero old lines and retain the staged line numbers.
           if ! awk '
-              /^diff --git / { in_hunk = 0; next }
-              /^@@ / { in_hunk = 1; next }
-              in_hunk && /^\+/ { print substr($0, 2) }
-          ' "$TEMP_SCAN_DIR/source.patch" > "$TEMP_PATCH"; then
+              /^diff --git / {
+                  if (old_remaining || new_remaining) exit 1
+                  header = $0 ORS
+                  in_hunk = added = previous_added = 0
+                  next
+              }
+              /^@@ / {
+                  if (old_remaining || new_remaining ||
+                      !match($0, /^@@ -[0-9]+(,[0-9]+)? [+][0-9]+(,[0-9]+)? @@/)) exit 1
+                  section = substr($0, RLENGTH + 1)
+                  old_fields = split(substr($2, 2), old_range, ",")
+                  new_fields = split(substr($3, 2), new_range, ",")
+                  old_remaining = old_fields == 1 ? 1 : old_range[2] + 0
+                  new_remaining = new_fields == 1 ? 1 : new_range[2] + 0
+                  in_hunk = 1
+                  previous_added = 0
+                  if (!new_remaining) next
+                  if (header != "") {
+                      printf "%s", header
+                      header = ""
+                  }
+                  printf "@@ -%d,0 +%d,%d @@%s\n", new_range[1] - added - 1, new_range[1], new_remaining, section
+                  added += new_remaining
+                  next
+              }
+              !in_hunk { header = header $0 ORS; next }
+              /^\+/ && new_remaining > 0 { print; new_remaining--; previous_added = 1; next }
+              /^-/ && old_remaining > 0 { old_remaining--; previous_added = 0; next }
+              /^\\ No newline at end of file$/ { if (previous_added) print; previous_added = 0; next }
+              { exit 1 }
+              END { if (old_remaining || new_remaining) exit 1 }
+          ' "$DIFF_PATCH" > "$ADDED_LINES_PATCH"; then
               cprint "${RED}" "Cannot extract staged additions. The commit cannot be checked."
-              exit 1
-          fi
-          TEMP_PATCH_RELATIVE="${TEMP_SCAN_DIR##*/}/temp.patch"
-          if ! printf '%s\n' "$TEMP_PATCH_RELATIVE" > "$TEMP_FILES_LIST"; then
-              cprint "${RED}" "Cannot write the scan file list. The commit cannot be checked."
-              exit 1
-          fi
-          # Native Windows cfcli resolves its home through USERPROFILE rather than HOME.
-          CFCLI_HOME="$HOME"
-          case "$OS_NAME" in
-              MINGW*|MSYS*|CYGWIN*) CFCLI_HOME="${USERPROFILE:-$HOME}" ;;
-          esac
-          set -- ls-files --others --exclude-standard
-          if [ -f "$CFCLI_HOME/.gitignore_global" ]; then
-              set -- "$@" "--exclude-from=$CFCLI_HOME/.gitignore_global"
-          fi
-          if ! git -C "$REPO_PATH" "$@" -- "$TEMP_PATCH_RELATIVE" > "$TEMP_SCAN_DIR/eligible.list" ||
-              ! grep -Fx -- "$TEMP_PATCH_RELATIVE" "$TEMP_SCAN_DIR/eligible.list" >/dev/null; then
-              cprint "${RED}" "Git ignore rules hide the temporary scan file. The commit cannot be checked."
               exit 1
           fi
           CFCLI_DIRECTORY="$(CDPATH= cd -- "$(dirname "$CFCLI_PATH")" && pwd -P)"
           CFCLI_PATH="$CFCLI_DIRECTORY/$CFCLI_ASSET"
+          if "$CFCLI_PATH" 2>&1 | grep -Fq -- "${ADDED_LINES_PATCH##*/}"; then
+              set -- "$REPO_PATH" "$ADDED_LINES_PATCH"
+          else
+              LEGACY_SCAN_RELATIVE="${TEMP_SCAN_DIR##*/}/staged-lines.patch"
+              TEMP_FILES_LIST="$TEMP_SCAN_DIR/files.list"
+              if ! awk '
+                  /^diff --git / { in_hunk = 0; next }
+                  /^@@ / { in_hunk = 1; next }
+                  in_hunk && /^\+/ { print substr($0, 2) }
+              ' "$ADDED_LINES_PATCH" > "$REPO_PATH/$LEGACY_SCAN_RELATIVE" ||
+                  ! printf '%s\n' "$LEGACY_SCAN_RELATIVE" > "$TEMP_FILES_LIST"; then
+                  cprint "${RED}" "Cannot prepare the scan for this CyberFerret CLI version."
+                  exit 1
+              fi
+              # Native Windows cfcli resolves its home through USERPROFILE rather than HOME.
+              CFCLI_HOME="$HOME"
+              case "$OS_NAME" in
+                  MINGW*|MSYS*|CYGWIN*) CFCLI_HOME="${USERPROFILE:-$HOME}" ;;
+              esac
+              set -- ls-files --others --exclude-standard
+              if [ -f "$CFCLI_HOME/.gitignore_global" ]; then
+                  set -- "$@" "--exclude-from=$CFCLI_HOME/.gitignore_global"
+              fi
+              if ! git -C "$REPO_PATH" "$@" -- "$LEGACY_SCAN_RELATIVE" > "$TEMP_SCAN_DIR/eligible.list" ||
+                  ! grep -Fx -- "$LEGACY_SCAN_RELATIVE" "$TEMP_SCAN_DIR/eligible.list" >/dev/null; then
+                  cprint "${RED}" "Git ignore rules hide the temporary scan file. The commit cannot be checked."
+                  exit 1
+              fi
+              set -- "$REPO_PATH" "$TEMP_FILES_LIST"
+          fi
           cprint "${CYAN}" "Using CyberFerret CLI ${SELECTED_VERSION}: ${CFCLI_PATH}"
           cprint "${CYAN}" "Reason: ${SELECTION_REASON}"
-          cprint "${CYAN}" "Calling ${CFCLI_PATH} ${REPO_PATH} ${TEMP_FILES_LIST}"
-          "$CFCLI_PATH" --mode=quick "$REPO_PATH" "$TEMP_FILES_LIST"
+          cprint "${CYAN}" "Calling ${CFCLI_PATH} --mode=quick $*"
+          "$CFCLI_PATH" --mode=quick "$@"
           CMD_EXIT_CODE=$?
           if [ $CMD_EXIT_CODE -ne 0 ]; then
               cprint "${RED}" "Commit is not allowed"

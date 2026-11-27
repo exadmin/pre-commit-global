@@ -61,17 +61,20 @@ platform asset in `cyberferret-dist/.cfcli-state`.
 
 #### Staged changes
 
-The commit hook extracts added lines from `git diff --cached --unified=0` and scans them with the existing cfcli
+The commit hook extracts added lines from `git diff --cached --unified=0` and scans them with cfcli
 `--mode=quick`. For a replacement, it scans the entire new line. Deleted lines, unchanged context, and unstaged
 changes are omitted. This also works before the first commit.
 
-The hook creates a temporary directory named `cf-scan.XXXXXX` inside the repository and passes only its `temp.patch`
-file to cfcli through a file list. It removes the directory after the check, including when cfcli rejects the commit.
-If Git ignore rules hide the scan file, the hook stops the commit instead of silently skipping the scan.
+The hook saves the staged Git diff as `diff.patch` and writes an additions-only Git patch to
+`diff-no-removed-lines.patch`. The filtered patch retains destination paths and line numbers. The hook removes
+the temporary `cf-scan.XXXXXX` directory after the check, including when cfcli rejects the commit.
 
-Findings refer to the temporary file and its line numbers. Original file and extension exclusions do not carry over
-to the extracted text. Added lines from separate blocks and files are concatenated, so multiline signatures can match
-across their boundaries. Binary changes contain no added text lines and are not analyzed by this check.
+When cfcli recognizes `diff-no-removed-lines.patch`, it scans each hunk separately and reports findings at their
+paths and line numbers in the staged files. It applies path, text, and extension exclusions using those paths.
+Binary changes provide no text lines to scan.
+
+Older cfcli versions scan a plain-text extract of the additions and report locations in that temporary extract.
+If Git ignore rules hide the extract, the hook stops the commit.
 
 #### Pin the CyberFerret CLI version
 

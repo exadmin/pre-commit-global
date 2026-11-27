@@ -112,7 +112,16 @@ write_native_executable() {
   MARKER="$2"
   cat > "$TARGET_PATH" <<EOF
 #!/bin/sh
-printf '%s\n' '$MARKER' "\$1" "\$2" "\$3" >> "\$TEST_CFCLI_LOG"
+if [ "\$#" -eq 0 ]; then
+  if [ "\$TEST_CFCLI_LEGACY" = "0" ]; then printf '%s\n' '  PATH_TO_PATCH  diff-no-removed-lines.patch'; fi
+  exit 1
+fi
+printf '%s\n' '$MARKER' "\$@" >> "\$TEST_CFCLI_LOG"
+if [ "\${3##*/}" = "diff-no-removed-lines.patch" ]; then
+  cp "\$3" "\$TEST_CFCLI_LOG.patch"
+  cp "\$(dirname "\$3")/diff.patch" "\$TEST_CFCLI_LOG.full.patch"
+  exit "\${TEST_CFCLI_EXIT:-0}"
+fi
 PATCH_RELATIVE="\$(cat "\$3")"
 git -C "\$2" ls-files --others --exclude-standard -- "\$PATCH_RELATIVE" > "\$TEST_CFCLI_LOG.eligible"
 cp "\$2/\$PATCH_RELATIVE" "\$TEST_CFCLI_LOG.patch"
@@ -163,11 +172,12 @@ setup_scenario() {
   TEST_API_FAIL=0
   TEST_DOWNLOAD_FAIL=0
   TEST_CFCLI_EXIT=0
+  TEST_CFCLI_LEGACY=0
   TEST_DIFF_FAIL=0
   TEST_REAL_GIT="$(command -v git)"
 
   export GIT_CONFIG_GLOBAL TEST_UNAME_S TEST_UNAME_M TEST_NOW TEST_API_RESPONSE
-  export TEST_API_FAIL TEST_DOWNLOAD_FAIL TEST_CFCLI_EXIT
+  export TEST_API_FAIL TEST_DOWNLOAD_FAIL TEST_CFCLI_EXIT TEST_CFCLI_LEGACY
   export TEST_DIFF_FAIL
   export TEST_CURL_LOG TEST_CFCLI_LOG TEST_DOWNLOAD_SOURCE TEST_REAL_GIT
 }
@@ -314,7 +324,8 @@ run_fallback_tests() {
   assert_file_contains "$TEST_CFCLI_LOG" "--mode=quick"
   assert_file_contains "$TEST_CFCLI_LOG" "$EXPECTED_REPO_PATH"
   assert_file_contains "$TEST_CFCLI_LOG" "$EXPECTED_REPO_PATH/cf-scan."
-  assert_file_contains "$TEST_CFCLI_LOG" "/files.list"
+  assert_equals "$(sed -n '3p' "$TEST_CFCLI_LOG")" "$EXPECTED_REPO_PATH"
+  assert_file_contains "$TEST_CFCLI_LOG" "/diff-no-removed-lines.patch"
 
   setup_scenario
   TEST_UNAME_M=riscv64
@@ -436,9 +447,10 @@ run_diff_tests() {
   run_hook
   assert_equals "$HOOK_EXIT" "0"
   assert_file_contains "$TEST_CFCLI_LOG.patch" "changed"
-  assert_file_contains "$TEST_CFCLI_LOG.eligible" "/temp.patch"
-  SCAN_LIST="$(tail -n 1 "$TEST_CFCLI_LOG")"
-  assert_file_not_exists "$(dirname "$SCAN_LIST")"
+  assert_file_contains "$TEST_CFCLI_LOG.patch" "+++ b/changed.txt"
+  assert_file_contains "$TEST_CFCLI_LOG.full.patch" "@@ -0,0 +1 @@"
+  STAGED_PATCH="$(tail -n 1 "$TEST_CFCLI_LOG")"
+  assert_file_not_exists "$(dirname "$STAGED_PATCH")"
 
   # The index holds the replacement; the working tree holds an unrelated value.
   git -C "$REPO_PATH" -c core.hooksPath=/dev/null commit -qm initial
@@ -448,8 +460,25 @@ run_diff_tests() {
   printf 'test@example.org\nunchanged-context\n+++literal\n' > "$REPO_PATH/changed.txt"
   git -C "$REPO_PATH" add changed.txt
   printf 'unstaged-value\n' > "$REPO_PATH/changed.txt"
+  GIT_DIFF_OPTS=--unified=1 run_hook
+  assert_equals "$HOOK_EXIT" "0"
+  assert_file_contains "$TEST_CFCLI_LOG.full.patch" "-email@example.com"
+  assert_file_contains "$TEST_CFCLI_LOG.patch" "+++ b/changed.txt"
+  assert_file_contains "$TEST_CFCLI_LOG.patch" "@@ -0,0 +1,1 @@"
+  assert_file_contains "$TEST_CFCLI_LOG.patch" "@@ -1,0 +3,1 @@"
+  assert_file_contains "$TEST_CFCLI_LOG.patch" "+test@example.org"
+  assert_file_contains "$TEST_CFCLI_LOG.patch" "++++literal"
+  if grep '^-[^-]' "$TEST_CFCLI_LOG.patch"; then
+    fail "Expected the filtered patch to omit removed lines"
+  fi
+  git -C "$REPO_PATH" apply --numstat "$TEST_CFCLI_LOG.patch" > "$TEST_CFCLI_LOG.numstat" ||
+    fail "Expected Git to read the additions-only patch"
+  assert_equals "$(cat "$TEST_CFCLI_LOG.numstat")" "$(printf '2\t0\tchanged.txt')"
+
+  TEST_CFCLI_LEGACY=1
   run_hook
   assert_equals "$HOOK_EXIT" "0"
+  assert_file_contains "$TEST_CFCLI_LOG.eligible" "/staged-lines.patch"
   EXPECTED_ADDITIONS="$(printf 'test@example.org\n+++literal')"
   assert_equals "$(cat "$TEST_CFCLI_LOG.patch")" "$EXPECTED_ADDITIONS"
 
